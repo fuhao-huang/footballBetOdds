@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>测试页面</title>
+</head>
+<body>
+    <h1>比赛数据测试</h1>
+    <div id="matches-data">正在加载...</div>
+
+    <script>
+    // 简单的测试脚本
+    fetch('/api/v1/matches')
+        .then(response => response.json())
+        .then(data => {
+            const container = document.getElementById('matches-data');
+            container.innerHTML = `
+                <h2>找到 ${data.length} 场比赛：</h2>
+                ${data.slice(0, 5).map(match => `
+                    <p>${match.home_team.name} vs ${match.away_team.name} (${match.league.name})</p>
+                `).join('')}
+            `;
+        })
+        .catch(error => {
+            document.getElementById('matches-data').innerHTML = '加载失败: ' + error.message;
+        });
+    </script>
+</body>
+</html>
