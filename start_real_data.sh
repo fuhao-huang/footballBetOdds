@@ -18,7 +18,7 @@ echo "📋 检查依赖包..."
 pip install -q fastapi uvicorn requests python-dotenv
 
 # 检查API密钥
-if [ -z "$ODDS_API_KEY" ] && [ ! -f ".env" ]; then
+if [ -z "$FOOTBALL_API_KEY" ] && [ ! -f ".env" ]; then
     echo ""
     echo "⚠️  未检测到API密钥配置"
     echo ""
@@ -44,7 +44,7 @@ if [ -f ".env" ]; then
 fi
 
 # 显示配置状态
-if [ -n "$ODDS_API_KEY" ]; then
+if [ -n "$FOOTBALL_API_KEY" ]; then
     echo "✅ 真实API密钥已配置"
     echo "📊 将获取真实的足球赔率数据"
 else

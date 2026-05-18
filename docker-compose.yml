@@ -1,56 +1,57 @@
 services:
-  postgres:
-    image: postgres:15
-    environment:
-      POSTGRES_DB: betting_db
-      POSTGRES_USER: betting_user
-      POSTGRES_PASSWORD: betting_pass
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    ports:
-      - "5432:5432"
-
   redis:
     image: redis:7-alpine
     ports:
       - "6379:6379"
 
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: betting_db
+      POSTGRES_USER: betting_user
+      POSTGRES_PASSWORD: betting_pass
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
   web:
     build: .
+    command: python real_data_app.py
     ports:
       - "8000:8000"
     depends_on:
-      - postgres
       - redis
-    environment:
-      - DATABASE_URL=postgresql://betting_user:betting_pass@postgres:5432/betting_db
-      - REDIS_URL=redis://redis:6379
-    volumes:
-      - ./app:/app
+      - postgres
+    env_file:
+      - .env
+    dns:
+      - 8.8.8.8
+      - 114.114.114.114
 
-  celery:
+  celery-worker:
     build: .
     command: celery -A app.celery_app worker --loglevel=info
     depends_on:
-      - postgres
       - redis
-    environment:
-      - DATABASE_URL=postgresql://betting_user:betting_pass@postgres:5432/betting_db
-      - REDIS_URL=redis://redis:6379
-    volumes:
-      - ./app:/app
+      - postgres
+    env_file:
+      - .env
+    dns:
+      - 8.8.8.8
+      - 114.114.114.114
 
   celery-beat:
     build: .
     command: celery -A app.celery_app beat --loglevel=info
     depends_on:
-      - postgres
       - redis
-    environment:
-      - DATABASE_URL=postgresql://betting_user:betting_pass@postgres:5432/betting_db
-      - REDIS_URL=redis://redis:6379
-    volumes:
-      - ./app:/app
+      - postgres
+    env_file:
+      - .env
+    dns:
+      - 8.8.8.8
+      - 114.114.114.114
 
 volumes:
   postgres_data:

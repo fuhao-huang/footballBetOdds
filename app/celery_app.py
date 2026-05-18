@@ -30,23 +30,27 @@ celery_app.conf.update(
 
 # 定时任务配置
 celery_app.conf.beat_schedule = {
+    'sync-football-api-data': {
+        'task': 'app.tasks.sync_football_api_data',
+        'schedule': crontab(minute='0', hour='8'),  # 每天1次（早晨8点），最大限度节省API额度
+    },
     'scrape-bet365-odds': {
         'task': 'app.tasks.scrape_bookmaker_odds',
-        'schedule': crontab(minute='*/15'),  # 每15分钟执行一次
+        'schedule': crontab(minute='0', hour='8'),  # 每天1次（早晨8点），与数据同步同步
         'args': ('Bet365',)
     },
     'scrape-william-hill-odds': {
         'task': 'app.tasks.scrape_bookmaker_odds',
-        'schedule': crontab(minute='*/15'),
+        'schedule': crontab(minute='0', hour='8'),  # 每天1次（早晨8点），与数据同步同步
         'args': ('William Hill',)
     },
     'find-arbitrage-opportunities': {
         'task': 'app.tasks.find_new_arbitrage_opportunities',
-        'schedule': crontab(minute='*/5'),  # 每5分钟检查套利机会
+        'schedule': crontab(minute='30', hour='8'),  # 每天1次（8:30），在数据同步后30分钟检查
     },
     'cleanup-expired-opportunities': {
         'task': 'app.tasks.cleanup_expired_opportunities',
-        'schedule': crontab(minute=0, hour='*/6'),  # 每6小时清理过期机会
+        'schedule': crontab(minute=0, hour='2'),  # 每天1次（凌晨2点）清理过期机会
     },
     'send-daily-summary': {
         'task': 'app.tasks.send_daily_summary',

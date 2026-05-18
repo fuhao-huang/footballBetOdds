@@ -11,76 +11,85 @@ import os
 
 logger = logging.getLogger(__name__)
 
-class OddsAPIClient:
+class FootballAPIClient:
     """
-    使用The Odds API (https://the-odds-api.com/) 获取合法的体育赔率数据
-    这是一个提供合法体育博彩赔率数据的商业API服务
+    使用 Football API (https://www.api-football.com/) 获取合法的体育赔率数据
+    API文档: https://v3.football.api-sports.io/
     """
 
     def __init__(self):
-        # 从环境变量获取API密钥 (需要注册获取)
-        self.api_key = os.getenv('ODDS_API_KEY', '')
-        self.base_url = 'https://api.the-odds-api.com/v4'
+        # 从环境变量获取API密钥和基础URL
+        self.api_key = os.getenv('FOOTBALL_API_KEY', '')
+        self.base_url = os.getenv('FOOTBALL_API_BASE_URL', 'https://v3.football.api-sports.io')
         self.session = requests.Session()
+        
+        # 设置请求头
+        self.session.headers.update({
+            'x-apisports-key': self.api_key
+        })
 
-        # 支持的博彩公司 (The Odds API支持的合法博彩公司)
+        # 支持的博彩公司 (Football API支持的合法博彩公司)
         self.supported_bookmakers = [
-            'bet365',
-            'williamhill_uk',
-            'pinnacle',
-            'betfair',
-            'unibet',
-            'marathonbet',
-            'betway',
-            'sport888',
+            'Bet365',
+            'William Hill',
+            'Pinnacle',
+            'Betfair',
+            'Unibet',
+            'Marathon Bet',
+            'Betway',
+            '888sport',
             'bwin'
         ]
 
     def get_available_sports(self) -> List[Dict]:
-        """获取可用的体育项目"""
+        """获取可用的体育项目（Football API主要专注于足球）"""
         if not self.api_key:
             logger.warning("未配置API密钥，返回演示数据")
             return self._get_demo_sports()
 
         try:
-            url = f"{self.base_url}/sports/"
-            params = {'api_key': self.api_key}
+            # Football API 主要通过 leagues 端点获取联赛信息
+            url = f"{self.base_url}/leagues"
+            params = {'current': 'true'}
 
             response = self.session.get(url, params=params)
             response.raise_for_status()
 
-            return response.json()
+            data = response.json()
+            return data.get('response', [])
 
         except Exception as e:
-            logger.error(f"获取体育项目失败: {str(e)}")
+            logger.error(f"获取联赛信息失败: {str(e)}")
             return self._get_demo_sports()
 
-    def get_football_odds(self, region: str = 'uk') -> List[Dict]:
+    def get_football_odds(self, region: str = 'eu') -> List[Dict]:
         """
         获取足球赔率数据
 
         Args:
-            region: 地区 ('uk', 'us', 'eu', 'au')
+            region: 地区 ('eu', 'uk', 'us', 'au') - 用于过滤博彩公司
         """
         if not self.api_key:
             logger.warning("未配置API密钥，返回演示数据")
             return self._get_demo_football_odds()
 
         try:
-            url = f"{self.base_url}/sports/soccer_epl/odds/"
+            # 获取今天的比赛赔率
+            today = datetime.now().strftime('%Y-%m-%d')
+            url = f"{self.base_url}/odds"
             params = {
-                'api_key': self.api_key,
-                'regions': region,
-                'markets': 'h2h,spreads,totals',  # 胜负、让球、大小球
-                'oddsFormat': 'decimal',
-                'bookmakers': ','.join(self.supported_bookmakers[:5])  # 限制请求的博彩公司数量
+                'date': today,
+                'bookmaker': '6',  # Bet365的ID
+                'bet': '1',  # Match Winner (1X2)
+                'page': '1'
             }
 
+            logger.info(f"正在获取 {today} 的赔率数据...")
             response = self.session.get(url, params=params, timeout=30)
             response.raise_for_status()
 
             odds_data = response.json()
-            return self._process_odds_data(odds_data)
+            return self._process_odds_data(odds_data.get('response', []))
 
         except Exception as e:
             logger.error(f"获取足球赔率失败: {str(e)}")
@@ -90,51 +99,72 @@ class OddsAPIClient:
         """处理原始赔率数据"""
         processed_matches = []
 
-        for game in raw_data:
+        for fixture_data in raw_data:
             try:
+                fixture = fixture_data.get('fixture', {})
+                league = fixture_data.get('league', {})
+                teams = fixture_data.get('teams', {})
+                odds_list = fixture_data.get('odds', [])
+
                 match_data = {
-                    'external_id': game['id'],
-                    'home_team': game['home_team'],
-                    'away_team': game['away_team'],
-                    'sport': game.get('sport_title', 'Football'),
-                    'league': self._extract_league_name(game.get('sport_key', '')),
-                    'commence_time': game['commence_time'],
+                    'external_id': str(fixture.get('id', '')),
+                    'home_team': teams.get('home', {}).get('name', ''),
+                    'away_team': teams.get('away', {}).get('name', ''),
+                    'sport': 'Football',
+                    'league': league.get('name', ''),
+                    'commence_time': fixture.get('date', ''),
                     'bookmaker_odds': []
                 }
 
                 # 处理每个博彩公司的赔率
-                for bookmaker in game.get('bookmakers', []):
+                for odds_item in odds_list:
+                    bookmaker = odds_item.get('bookmaker', {})
+                    bets = odds_item.get('bets', [])
+
                     bookmaker_data = {
-                        'bookmaker': bookmaker['title'],
-                        'last_update': bookmaker['last_update'],
+                        'bookmaker': bookmaker.get('name', ''),
+                        'last_update': odds_item.get('update', ''),
                         'markets': {}
                     }
 
-                    # 处理不同市场的赔率
-                    for market in bookmaker.get('markets', []):
-                        market_key = market['key']  # h2h, spreads, totals
-                        outcomes = {}
+                    # 处理不同投注类型的赔率
+                    for bet in bets:
+                        bet_name = bet.get('name', '')
+                        values = bet.get('values', [])
 
-                        for outcome in market.get('outcomes', []):
-                            if market_key == 'h2h':
-                                # 胜负盘
-                                if outcome['name'] == match_data['home_team']:
-                                    outcomes['home'] = outcome['price']
-                                elif outcome['name'] == match_data['away_team']:
-                                    outcomes['away'] = outcome['price']
-                                else:
-                                    outcomes['draw'] = outcome['price']
+                        if 'Match Winner' in bet_name or '1X2' in bet_name:
+                            # 胜负盘 (1X2)
+                            h2h_outcomes = {}
+                            for value in values:
+                                val = value.get('value', '')
+                                odd = value.get('odd', '')
+                                if odd and odd != 'None':
+                                    if 'Home' in val or '1' == val:
+                                        h2h_outcomes['home'] = float(odd)
+                                    elif 'Draw' in val or 'X' == val:
+                                        h2h_outcomes['draw'] = float(odd)
+                                    elif 'Away' in val or '2' == val:
+                                        h2h_outcomes['away'] = float(odd)
+                            
+                            if h2h_outcomes:
+                                bookmaker_data['markets']['h2h'] = h2h_outcomes
 
-                            elif market_key == 'totals':
-                                # 大小球
-                                point = outcome.get('point', 2.5)
-                                if outcome['name'] == 'Over':
-                                    outcomes[f'over_{point}'] = outcome['price']
-                                else:
-                                    outcomes[f'under_{point}'] = outcome['price']
-
-                        if outcomes:
-                            bookmaker_data['markets'][market_key] = outcomes
+                        elif 'Over/Under' in bet_name or 'Goals Over/Under' in bet_name:
+                            # 大小球
+                            totals_outcomes = {}
+                            for value in values:
+                                val = value.get('value', '')
+                                odd = value.get('odd', '')
+                                handicap = value.get('handicap', '')
+                                if odd and odd != 'None':
+                                    point = handicap if handicap else '2.5'
+                                    if 'Over' in val:
+                                        totals_outcomes[f'over_{point}'] = float(odd)
+                                    elif 'Under' in val:
+                                        totals_outcomes[f'under_{point}'] = float(odd)
+                            
+                            if totals_outcomes:
+                                bookmaker_data['markets']['totals'] = totals_outcomes
 
                     if bookmaker_data['markets']:
                         match_data['bookmaker_odds'].append(bookmaker_data)
@@ -149,7 +179,7 @@ class OddsAPIClient:
         return processed_matches
 
     def _extract_league_name(self, sport_key: str) -> str:
-        """从sport_key提取联赛名称"""
+        """从sport_key提取联赛名称（保留用于兼容性）"""
         league_mapping = {
             'soccer_epl': '英超',
             'soccer_spain_la_liga': '西甲',
@@ -160,6 +190,40 @@ class OddsAPIClient:
             'soccer_uefa_europa_league': '欧联杯'
         }
         return league_mapping.get(sport_key, '未知联赛')
+
+    def get_bookmakers(self) -> List[Dict]:
+        """获取所有可用的博彩公司列表"""
+        if not self.api_key:
+            return []
+
+        try:
+            url = f"{self.base_url}/odds/bookmakers"
+            response = self.session.get(url, timeout=30)
+            response.raise_for_status()
+
+            data = response.json()
+            return data.get('response', [])
+
+        except Exception as e:
+            logger.error(f"获取博彩公司列表失败: {str(e)}")
+            return []
+
+    def get_bets(self) -> List[Dict]:
+        """获取所有可用的投注类型列表"""
+        if not self.api_key:
+            return []
+
+        try:
+            url = f"{self.base_url}/odds/bets"
+            response = self.session.get(url, timeout=30)
+            response.raise_for_status()
+
+            data = response.json()
+            return data.get('response', [])
+
+        except Exception as e:
+            logger.error(f"获取投注类型列表失败: {str(e)}")
+            return []
 
     def _get_demo_sports(self) -> List[Dict]:
         """演示体育项目数据"""

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-真实数据版本 - 使用The Odds API获取真实的赔率数据
-使用前请先注册并获取API密钥: https://the-odds-api.com/
+真实数据版本 - 从数据库读取赔率数据
+数据由 Celery 定时任务从 Football API 同步到数据库
+前端和定时任务共享同一个数据库，节省API额度
 """
 
 from fastapi import FastAPI
@@ -10,8 +11,11 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from datetime import datetime, timedelta
 import os
-import requests
+import sys
 import logging
+
+# 添加 app 目录到路径
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # 配置日志
 logging.basicConfig(level=logging.INFO)
@@ -36,316 +40,197 @@ app.add_middleware(
 if os.path.exists("static"):
     app.mount("/static", StaticFiles(directory="static"), name="static")
 
-# The Odds API 配置
-ODDS_API_KEY = os.getenv('ODDS_API_KEY', '')
-ODDS_API_BASE = 'https://api.the-odds-api.com/v4'
+# 数据库配置
+FOOTBALL_API_KEY = os.getenv('FOOTBALL_API_KEY', '')  # 保留用于检查配置状态
+FOOTBALL_API_BASE = os.getenv('FOOTBALL_API_BASE_URL', 'https://v3.football.api-sports.io')
 
-class RealOddsClient:
-    """真实赔率数据客户端"""
+# 导入数据库模型
+from app.models.database import SessionLocal, Match, Odds, Bookmaker, League, Team, ArbitrageOpportunity
+
+class DatabaseOddsClient:
+    """从数据库读取赔率数据的客户端"""
 
     def __init__(self):
-        self.api_key = ODDS_API_KEY
-        self.base_url = ODDS_API_BASE
-        self.session = requests.Session()
+        pass
+
+    def get_matches_and_odds(self):
+        """从数据库获取比赛和赔率数据"""
+        db = SessionLocal()
+        try:
+            # 获取未来7天的比赛
+            now = datetime.now()
+            future_date = now + timedelta(days=7)
+            
+            matches = db.query(Match).filter(
+                Match.match_time >= now,
+                Match.match_time <= future_date,
+                Match.status == 'scheduled'
+            ).all()
+            
+            result = []
+            for match in matches:
+                # 获取该比赛的所有赔率
+                odds_list = db.query(Odds).filter(
+                    Odds.match_id == match.id
+                ).all()
+                
+                bookmaker_odds = []
+                for odd in odds_list:
+                    bookmaker_name = odd.bookmaker.name if odd.bookmaker else "Unknown"
+                    bookmaker_odds.append({
+                        'bookmaker_name': bookmaker_name,
+                        'last_update': odd.timestamp.isoformat() if odd.timestamp else '',
+                        'markets': {
+                            'h2h': {
+                                'home_odds': odd.home_odds,
+                                'draw_odds': odd.draw_odds,
+                                'away_odds': odd.away_odds
+                            }
+                        }
+                    })
+                
+                if bookmaker_odds:
+                    result.append({
+                        'id': match.id,
+                        'home_team': {
+                            'id': match.home_team.id if match.home_team else 0,
+                            'name': match.home_team.name if match.home_team else 'Unknown',
+                            'country': match.home_team.country if match.home_team else ''
+                        },
+                        'away_team': {
+                            'id': match.away_team.id if match.away_team else 0,
+                            'name': match.away_team.name if match.away_team else 'Unknown',
+                            'country': match.away_team.country if match.away_team else ''
+                        },
+                        'league': {
+                            'id': match.league.id if match.league else 0,
+                            'name': match.league.name if match.league else 'Unknown',
+                            'country': match.league.country if match.league else ''
+                        },
+                        'match_time': match.match_time.isoformat(),
+                        'status': match.status,
+                        'bookmaker_odds': bookmaker_odds,
+                        'external_id': str(match.id)
+                    })
+            
+            logger.info(f"从数据库获取到 {len(result)} 场比赛")
+            return result
+            
+        except Exception as e:
+            logger.error(f"从数据库获取数据失败: {str(e)}")
+            return []
+        finally:
+            db.close()
+
+    def get_arbitrage_opportunities(self):
+        """从数据库获取套利机会"""
+        db = SessionLocal()
+        try:
+            now = datetime.now()
+            opportunities = db.query(ArbitrageOpportunity).filter(
+                ArbitrageOpportunity.is_active == True,
+                ArbitrageOpportunity.expires_at >= now
+            ).order_by(ArbitrageOpportunity.profit_percentage.desc()).all()
+            
+            result = []
+            for opp in opportunities:
+                result.append({
+                    'id': opp.id,
+                    'match': {
+                        'id': opp.match_id,
+                        'home_team': {
+                            'id': opp.match.home_team.id if opp.match and opp.match.home_team else 0,
+                            'name': opp.match.home_team.name if opp.match and opp.match.home_team else 'Unknown',
+                            'country': opp.match.home_team.country if opp.match and opp.match.home_team else ''
+                        },
+                        'away_team': {
+                            'id': opp.match.away_team.id if opp.match and opp.match.away_team else 0,
+                            'name': opp.match.away_team.name if opp.match and opp.match.away_team else 'Unknown',
+                            'country': opp.match.away_team.country if opp.match and opp.match.away_team else ''
+                        },
+                        'league': {
+                            'id': opp.match.league.id if opp.match and opp.match.league else 0,
+                            'name': opp.match.league.name if opp.match and opp.match.league else 'Unknown',
+                            'country': opp.match.league.country if opp.match and opp.match.league else ''
+                        },
+                        'match_time': opp.match.match_time.isoformat() if opp.match and opp.match.match_time else '',
+                        'status': opp.match.status if opp.match else 'scheduled',
+                        'bookmaker_odds': [],
+                        'external_id': str(opp.match_id)
+                    },
+                    'bet_type': opp.bet_type,
+                    'market': opp.market,
+                    'profit_percentage': opp.profit_percentage,
+                    'total_stake': opp.total_stake,
+                    'home_bookmaker': {
+                        'name': opp.home_bookmaker.name if opp.home_bookmaker else 'Unknown',
+                        'is_active': True
+                    },
+                    'home_odds': opp.home_odds,
+                    'home_stake': opp.home_stake,
+                    'draw_bookmaker': {
+                        'name': opp.draw_bookmaker.name if opp.draw_bookmaker else 'Unknown',
+                        'is_active': True
+                    },
+                    'draw_odds': opp.draw_odds,
+                    'draw_stake': opp.draw_stake,
+                    'away_bookmaker': {
+                        'name': opp.away_bookmaker.name if opp.away_bookmaker else 'Unknown',
+                        'is_active': True
+                    },
+                    'away_odds': opp.away_odds,
+                    'away_stake': opp.away_stake,
+                    'created_at': opp.created_at.isoformat() if opp.created_at else '',
+                    'expires_at': opp.match.match_time.isoformat() if opp.match and opp.match.match_time else ''
+                })
+            
+            logger.info(f"从数据库获取到 {len(result)} 个套利机会")
+            return result
+            
+        except Exception as e:
+            logger.error(f"从数据库获取套利机会失败: {str(e)}")
+            return []
+        finally:
+            db.close()
 
     def get_sports(self):
-        """获取可用的体育项目"""
-        if not self.api_key:
-            return self._get_demo_sports()
-
+        """获取联赛信息（从数据库）"""
+        db = SessionLocal()
         try:
-            url = f"{self.base_url}/sports/"
-            params = {'api_key': self.api_key}
-
-            response = self.session.get(url, params=params, timeout=30)
-            response.raise_for_status()
-
-            return response.json()
-
+            leagues = db.query(League).all()
+            return [{
+                'id': league.id,
+                'name': league.name,
+                'country': league.country
+            } for league in leagues]
         except Exception as e:
-            logger.error(f"获取体育项目失败: {str(e)}")
-            return self._get_demo_sports()
-
-    def get_soccer_odds(self, region='uk'):
-        """获取足球赔率"""
-        if not self.api_key:
-            logger.warning("未配置API密钥，请设置 ODDS_API_KEY 环境变量")
-            return self._get_demo_odds()
-
-        soccer_leagues = [
-            'soccer_epl',  # 英超
-            'soccer_spain_la_liga',  # 西甲
-            'soccer_germany_bundesliga',  # 德甲
-            'soccer_italy_serie_a',  # 意甲
-            'soccer_france_ligue_one',  # 法甲
-        ]
-
-        all_odds = []
-
-        for league in soccer_leagues:
-            try:
-                url = f"{self.base_url}/sports/{league}/odds/"
-                params = {
-                    'api_key': self.api_key,
-                    'regions': region,
-                    'markets': 'h2h,spreads,totals',
-                    'oddsFormat': 'decimal',
-                    'bookmakers': 'bet365,williamhill_uk,pinnacle,betfair,unibet'
-                }
-
-                logger.info(f"正在获取 {league} 的赔率数据...")
-                response = self.session.get(url, params=params, timeout=30)
-                response.raise_for_status()
-
-                league_odds = response.json()
-
-                # 处理并标准化数据
-                processed_odds = self._process_league_odds(league_odds, league)
-                all_odds.extend(processed_odds)
-
-                logger.info(f"成功获取 {league} 的 {len(processed_odds)} 场比赛数据")
-
-            except requests.exceptions.HTTPError as e:
-                if e.response.status_code == 401:
-                    logger.error("API密钥无效，请检查 ODDS_API_KEY")
-                    return self._get_demo_odds()
-                elif e.response.status_code == 429:
-                    logger.error("API请求频率超限，请等待或升级账户")
-                    break
-                else:
-                    logger.error(f"HTTP错误 {e.response.status_code}: {str(e)}")
-
-            except Exception as e:
-                logger.error(f"获取 {league} 赔率失败: {str(e)}")
-                continue
-
-        if not all_odds:
-            logger.warning("未获取到任何真实数据，返回演示数据")
-            return self._get_demo_odds()
-
-        logger.info(f"总共获取到 {len(all_odds)} 场比赛的赔率数据")
-        return all_odds
-
-    def _process_league_odds(self, raw_odds, league_key):
-        """处理联赛赔率数据"""
-        processed = []
-
-        league_names = {
-            'soccer_epl': '英超',
-            'soccer_spain_la_liga': '西甲',
-            'soccer_germany_bundesliga': '德甲',
-            'soccer_italy_serie_a': '意甲',
-            'soccer_france_ligue_one': '法甲'
-        }
-
-        league_name = league_names.get(league_key, '未知联赛')
-
-        for game in raw_odds:
-            try:
-                match_data = {
-                    'id': len(processed) + 1,
-                    'home_team': {
-                        'id': len(processed) * 2 + 1,
-                        'name': game['home_team'],
-                        'country': self._get_country_by_league(league_key)
-                    },
-                    'away_team': {
-                        'id': len(processed) * 2 + 2,
-                        'name': game['away_team'],
-                        'country': self._get_country_by_league(league_key)
-                    },
-                    'league': {
-                        'id': self._get_league_id(league_key),
-                        'name': league_name,
-                        'country': self._get_country_by_league(league_key)
-                    },
-                    'match_time': game['commence_time'],
-                    'status': 'scheduled',
-                    'bookmaker_odds': [],
-                    'external_id': game['id']
-                }
-
-                # 处理博彩公司赔率
-                for bookmaker in game.get('bookmakers', []):
-                    bookmaker_data = {
-                        'bookmaker_name': bookmaker['title'],
-                        'last_update': bookmaker['last_update'],
-                        'markets': {}
-                    }
-
-                    for market in bookmaker.get('markets', []):
-                        market_key = market['key']
-                        outcomes = {}
-
-                        for outcome in market.get('outcomes', []):
-                            if market_key == 'h2h':
-                                if outcome['name'] == game['home_team']:
-                                    outcomes['home_odds'] = outcome['price']
-                                elif outcome['name'] == game['away_team']:
-                                    outcomes['away_odds'] = outcome['price']
-                                else:
-                                    outcomes['draw_odds'] = outcome['price']
-
-                            elif market_key == 'totals':
-                                point = outcome.get('point', 2.5)
-                                if outcome['name'] == 'Over':
-                                    outcomes[f'over_{point}'] = outcome['price']
-                                else:
-                                    outcomes[f'under_{point}'] = outcome['price']
-
-                        if outcomes:
-                            bookmaker_data['markets'][market_key] = outcomes
-
-                    if bookmaker_data['markets']:
-                        match_data['bookmaker_odds'].append(bookmaker_data)
-
-                if match_data['bookmaker_odds']:
-                    processed.append(match_data)
-
-            except Exception as e:
-                logger.error(f"处理比赛数据失败: {str(e)}")
-                continue
-
-        return processed
-
-    def _get_country_by_league(self, league_key):
-        """根据联赛获取国家"""
-        country_map = {
-            'soccer_epl': '英国',
-            'soccer_spain_la_liga': '西班牙',
-            'soccer_germany_bundesliga': '德国',
-            'soccer_italy_serie_a': '意大利',
-            'soccer_france_ligue_one': '法国'
-        }
-        return country_map.get(league_key, '未知')
-
-    def _get_league_id(self, league_key):
-        """根据联赛键获取ID"""
-        league_ids = {
-            'soccer_epl': 1,
-            'soccer_spain_la_liga': 2,
-            'soccer_germany_bundesliga': 3,
-            'soccer_italy_serie_a': 4,
-            'soccer_france_ligue_one': 5
-        }
-        return league_ids.get(league_key, 1)
-
-    def _get_demo_sports(self):
-        """演示体育数据"""
-        return [
-            {'key': 'soccer_epl', 'title': '英超', 'description': 'English Premier League'},
-            {'key': 'soccer_spain_la_liga', 'title': '西甲', 'description': 'Spanish La Liga'},
-            {'key': 'soccer_germany_bundesliga', 'title': '德甲', 'description': 'German Bundesliga'}
-        ]
-
-    def _get_demo_odds(self):
-        """演示赔率数据"""
-        return [
-            {
-                'id': 1,
-                'home_team': {'id': 1, 'name': '曼城', 'country': '英国'},
-                'away_team': {'id': 2, 'name': '阿森纳', 'country': '英国'},
-                'league': {'id': 1, 'name': '英超', 'country': '英国'},
-                'match_time': (datetime.now() + timedelta(days=1)).isoformat(),
-                'status': 'scheduled',
-                'bookmaker_odds': [
-                    {
-                        'bookmaker_name': 'Bet365',
-                        'markets': {'h2h': {'home_odds': 2.10, 'draw_odds': 3.40, 'away_odds': 4.20}}
-                    }
-                ]
-            }
-        ]
+            logger.error(f"获取联赛信息失败: {str(e)}")
+            return []
+        finally:
+            db.close()
 
 # 创建客户端实例
-odds_client = RealOddsClient()
-
-def calculate_arbitrage_opportunities(matches_with_odds):
-    """计算套利机会"""
-    opportunities = []
-
-    for match in matches_with_odds:
-        try:
-            # 收集每个市场的最佳赔率
-            best_h2h_odds = {}
-
-            for bookmaker_data in match.get('bookmaker_odds', []):
-                h2h_market = bookmaker_data.get('markets', {}).get('h2h', {})
-
-                if h2h_market:
-                    bookmaker_name = bookmaker_data['bookmaker_name']
-
-                    for outcome, odds in h2h_market.items():
-                        if outcome not in best_h2h_odds or odds > best_h2h_odds[outcome]['odds']:
-                            best_h2h_odds[outcome] = {
-                                'odds': odds,
-                                'bookmaker': bookmaker_name
-                            }
-
-            # 检查是否存在套利机会
-            if all(key in best_h2h_odds for key in ['home_odds', 'draw_odds', 'away_odds']):
-                home_odds = best_h2h_odds['home_odds']['odds']
-                draw_odds = best_h2h_odds['draw_odds']['odds']
-                away_odds = best_h2h_odds['away_odds']['odds']
-
-                total_prob = (1/home_odds) + (1/draw_odds) + (1/away_odds)
-
-                if total_prob < 1.0:  # 存在套利机会
-                    profit_percentage = (1 - total_prob) * 100
-
-                    # 计算投注分配
-                    total_stake = 1000
-                    home_stake = (1/home_odds) / total_prob * total_stake
-                    draw_stake = (1/draw_odds) / total_prob * total_stake
-                    away_stake = (1/away_odds) / total_prob * total_stake
-
-                    opportunity = {
-                        'id': len(opportunities) + 1,
-                        'match': match,
-                        'bet_type': '1X2',
-                        'market': 'Full Time',
-                        'profit_percentage': round(profit_percentage, 2),
-                        'total_stake': total_stake,
-                        'home_bookmaker': {'name': best_h2h_odds['home_odds']['bookmaker'], 'is_active': True},
-                        'home_odds': home_odds,
-                        'home_stake': round(home_stake, 2),
-                        'draw_bookmaker': {'name': best_h2h_odds['draw_odds']['bookmaker'], 'is_active': True},
-                        'draw_odds': draw_odds,
-                        'draw_stake': round(draw_stake, 2),
-                        'away_bookmaker': {'name': best_h2h_odds['away_odds']['bookmaker'], 'is_active': True},
-                        'away_odds': away_odds,
-                        'away_stake': round(away_stake, 2),
-                        'created_at': datetime.now().isoformat(),
-                        'expires_at': match['match_time']
-                    }
-
-                    opportunities.append(opportunity)
-
-        except Exception as e:
-            logger.error(f"计算套利机会失败: {str(e)}")
-            continue
-
-    return opportunities
+odds_client = DatabaseOddsClient()
 
 # 全局缓存
 cached_matches = []
 cached_opportunities = []
 cache_timestamp = None
-CACHE_DURATION = 300  # 5分钟缓存
+CACHE_DURATION = 300  # 5分钟缓存（从数据库读取很快，但避免频繁查询）
 
 def get_cached_data():
-    """获取缓存数据或刷新"""
+    """获取缓存数据或从数据库刷新"""
     global cached_matches, cached_opportunities, cache_timestamp
 
     current_time = datetime.now().timestamp()
 
     # 检查缓存是否过期
     if not cache_timestamp or current_time - cache_timestamp > CACHE_DURATION:
-        logger.info("缓存过期，正在刷新数据...")
+        logger.info("缓存过期，从数据库刷新数据...")
 
-        # 获取新数据
-        new_matches = odds_client.get_soccer_odds()
-        new_opportunities = calculate_arbitrage_opportunities(new_matches)
+        # 从数据库获取数据（不再调用API）
+        new_matches = odds_client.get_matches_and_odds()
+        new_opportunities = odds_client.get_arbitrage_opportunities()
 
         # 更新缓存
         cached_matches = new_matches
@@ -367,8 +252,8 @@ async def root():
             "version": "1.0.0-real",
             "docs": "/docs",
             "api_base": "/api/v1",
-            "api_key_configured": bool(ODDS_API_KEY),
-            "instructions": "请配置 ODDS_API_KEY 环境变量以获取真实数据"
+            "data_source": "database",
+            "api_key_configured": bool(FOOTBALL_API_KEY)
         }
 
 @app.get("/health")
@@ -377,19 +262,59 @@ async def health_check():
     return {
         "status": "healthy",
         "service": "betting-odds-comparison-real",
-        "api_key_configured": bool(ODDS_API_KEY),
+        "data_source": "database",
+        "api_key_configured": bool(FOOTBALL_API_KEY),
         "cache_status": "active" if cache_timestamp else "empty"
     }
 
 @app.get("/api/v1/matches")
-async def get_matches():
-    """获取比赛列表"""
+async def get_matches(page: int = 1, limit: int = 20, league_id: int = None):
+    """获取比赛列表（支持分页和联赛筛选）"""
     matches, _ = get_cached_data()
-    return matches
+    
+    # 如果指定了联赛ID，进行筛选
+    if league_id:
+        matches = [m for m in matches if m.get('league', {}).get('id') == league_id]
+    
+    # 计算分页
+    total = len(matches)
+    start = (page - 1) * limit
+    end = start + limit
+    
+    # 返回分页数据
+    paginated_matches = matches[start:end]
+    
+    return {
+        "data": paginated_matches,
+        "pagination": {
+            "page": page,
+            "limit": limit,
+            "total": total,
+            "pages": (total + limit - 1) // limit if limit > 0 else 0
+        }
+    }
+
+@app.get("/api/v1/matches/{match_id}/odds")
+async def get_match_odds(match_id: int):
+    """获取指定比赛的详细赔率"""
+    matches, _ = get_cached_data()
+    
+    # 查找指定比赛
+    for match in matches:
+        if match.get('id') == match_id:
+            return {
+                "status": "success",
+                "data": match
+            }
+    
+    return {
+        "status": "error",
+        "message": "比赛不存在"
+    }
 
 @app.get("/api/v1/arbitrage-opportunities")
 async def get_arbitrage_opportunities(min_profit: float = 0.5):
-    """获取套利机会"""
+    """获取套利机会（直接从数据库读取）"""
     _, opportunities = get_cached_data()
 
     # 过滤最小利润率
@@ -399,7 +324,7 @@ async def get_arbitrage_opportunities(min_profit: float = 0.5):
 
 @app.get("/api/v1/sports")
 async def get_sports():
-    """获取支持的体育项目"""
+    """获取支持的体育项目（从数据库读取）"""
     return odds_client.get_sports()
 
 @app.get("/api/v1/leagues")
@@ -419,7 +344,7 @@ async def get_leagues():
 
 @app.post("/api/v1/refresh-data")
 async def refresh_data():
-    """手动刷新数据"""
+    """手动刷新数据（从数据库）"""
     global cache_timestamp
     cache_timestamp = None  # 强制刷新缓存
 
@@ -436,7 +361,8 @@ async def refresh_data():
 async def get_status():
     """获取系统状态"""
     return {
-        "api_key_configured": bool(ODDS_API_KEY),
+        "api_key_configured": bool(FOOTBALL_API_KEY),
+        "data_source": "database",
         "cache_timestamp": datetime.fromtimestamp(cache_timestamp).isoformat() if cache_timestamp else None,
         "cached_matches": len(cached_matches),
         "cached_opportunities": len(cached_opportunities),
@@ -446,21 +372,22 @@ async def get_status():
 if __name__ == "__main__":
     import uvicorn
 
-    if not ODDS_API_KEY:
-        print("⚠️  未检测到 ODDS_API_KEY 环境变量")
+    if not FOOTBALL_API_KEY:
+        print("️  未检测到 FOOTBALL_API_KEY 环境变量")
         print("📋 获取API密钥的步骤:")
-        print("1. 访问 https://the-odds-api.com/")
+        print("1. 访问 https://www.api-football.com/")
         print("2. 注册免费账户 (每月500次免费请求)")
-        print("3. 设置环境变量: export ODDS_API_KEY='your-api-key-here'")
+        print("3. 设置环境变量: export FOOTBALL_API_KEY='your-api-key-here'")
         print("4. 重新启动应用")
         print("")
         print("🚀 系统将使用演示数据启动...")
     else:
-        print("✅ API密钥已配置，将获取真实数据")
+        print("✅ API密钥已配置，Celery定时任务将同步真实数据")
 
-    print("🌐 启动真实数据版足球博彩赔率对比系统...")
+    print(" 启动真实数据版足球博彩赔率对比系统...")
     print("📊 访问地址: http://localhost:8000")
     print("📖 API文档: http://localhost:8000/docs")
-    print("🔄 数据刷新间隔: 5分钟")
+    print("💾 数据源: PostgreSQL数据库")
+    print("🔄 数据刷新间隔: Celery定时任务每30分钟同步")
 
     uvicorn.run(app, host="0.0.0.0", port=8000)

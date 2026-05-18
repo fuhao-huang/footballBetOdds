@@ -9,6 +9,12 @@ let currentFilters = {
     sortBy: 'profit'
 };
 
+// 分页变量
+let currentPage = 1;
+let limit = 20;
+let totalMatches = 0;
+let totalPages = 0;
+
 // API 基础URL
 const API_BASE = '/api/v1';
 
@@ -16,7 +22,37 @@ const API_BASE = '/api/v1';
 document.addEventListener('DOMContentLoaded', function() {
     console.log('页面加载完成，开始初始化...');
     initializePage();
+    setupCollapseListeners();
 });
+
+// 设置折叠按钮监听器
+function setupCollapseListeners() {
+    // 比赛列表折叠
+    const matchesCollapse = document.getElementById('matches-content');
+    const matchesIcon = document.getElementById('matches-collapse-icon');
+    
+    if (matchesCollapse && matchesIcon) {
+        matchesCollapse.addEventListener('show.bs.collapse', function() {
+            matchesIcon.className = 'fas fa-chevron-up text-muted';
+        });
+        matchesCollapse.addEventListener('hide.bs.collapse', function() {
+            matchesIcon.className = 'fas fa-chevron-down text-muted';
+        });
+    }
+    
+    // 套利机会折叠
+    const arbitrageCollapse = document.getElementById('arbitrage-content');
+    const arbitrageIcon = document.getElementById('arbitrage-collapse-icon');
+    
+    if (arbitrageCollapse && arbitrageIcon) {
+        arbitrageCollapse.addEventListener('show.bs.collapse', function() {
+            arbitrageIcon.className = 'fas fa-chevron-up text-muted';
+        });
+        arbitrageCollapse.addEventListener('hide.bs.collapse', function() {
+            arbitrageIcon.className = 'fas fa-chevron-down text-muted';
+        });
+    }
+}
 
 // 初始化页面
 async function initializePage() {
@@ -61,18 +97,37 @@ async function loadLeagues() {
     }
 }
 
-// 加载所有比赛数据
-async function loadMatches() {
+// 加载所有比赛数据（使用分页）
+async function loadMatches(page = 1) {
     try {
-        const response = await fetch(`${API_BASE}/matches`);
+        // 构建查询参数
+        const params = new URLSearchParams({
+            page: page.toString(),
+            limit: limit.toString()
+        });
+        
+        // 如果选择了联赛，添加联赛筛选参数
+        if (currentFilters.league) {
+            params.append('league_id', currentFilters.league);
+        }
+        
+        const response = await fetch(`${API_BASE}/matches?${params}`);
         if (!response.ok) {
             throw new Error(`HTTP error! status: ${response.status}`);
         }
-        allMatches = await response.json();
-        console.log(`加载了 ${allMatches.length} 场比赛`);
+        const data = await response.json();
+        allMatches = data.data || [];
+        totalMatches = data.pagination?.total || 0;
+        totalPages = data.pagination?.pages || 0;
+        currentPage = page; // 始终使用请求的page，而不是API返回的（避免覆盖）
+        
+        console.log(`加载了第 ${currentPage}/${totalPages} 页，共 ${totalMatches} 场比赛，本页${allMatches.length}场`);
     } catch (error) {
         console.error('加载比赛数据失败:', error);
         allMatches = [];
+        totalMatches = 0;
+        totalPages = 0;
+        currentPage = 1;
     }
 }
 
@@ -80,8 +135,7 @@ async function loadMatches() {
 async function loadArbitrageOpportunities() {
     try {
         const params = new URLSearchParams({
-            min_profit: currentFilters.minProfit,
-            days_ahead: 7
+            min_profit: currentFilters.minProfit
         });
 
         const response = await fetch(`${API_BASE}/arbitrage-opportunities?${params}`);
@@ -141,57 +195,60 @@ function createArbitrageCard(opportunity) {
     const formatStake = (stake) => stake ? `¥${stake.toFixed(0)}` : '-';
     const formatOdds = (odds) => odds ? odds.toFixed(2) : '-';
 
+    // 计算预期盈利
+    const expectedProfit = (opportunity.total_stake * opportunity.profit_percentage / 100).toFixed(2);
+
     return `
-        <div class="card arbitrage-card mb-3">
+        <div class="arbitrage-card border-glow mb-3 fade-in">
             <div class="card-body">
                 <div class="row align-items-center">
-                    <div class="col-md-4">
-                        <h6 class="card-title mb-1">
-                            <i class="fas fa-futbol text-primary"></i>
+                    <div class="col-md-3">
+                        <h6 class="card-title mb-1" style="color: #ffffff; font-weight: 700;">
+                            <i class="fas fa-futbol" style="color: #00f3ff;"></i>
                             ${match.home_team.name} vs ${match.away_team.name}
                         </h6>
-                        <small class="text-muted">
+                        <small style="color: #a5b4fc;">
                             <i class="fas fa-trophy"></i> ${match.league.name}
-                            <br>
-                            <i class="fas fa-clock"></i> ${formatDateTime(match.match_time)}
                         </small>
                     </div>
                     <div class="col-md-2 text-center">
-                        <span class="badge bg-primary">${opportunity.bet_type}</span>
-                        ${opportunity.market ? `<br><small>${opportunity.market}</small>` : ''}
+                        <span class="bet-type-badge">${opportunity.bet_type}</span>
+                        ${opportunity.market ? `<br><small style="color: #a5b4fc;">${opportunity.market}</small>` : ''}
                     </div>
                     <div class="col-md-2 text-center">
-                        <div class="profit-badge ${profitClass}">
+                        <div class="profit-badge">
                             <i class="fas fa-percentage"></i>
                             ${opportunity.profit_percentage.toFixed(2)}%
                         </div>
-                        <small class="text-muted">利润率</small>
+                        <div style="color: #00ff88; font-weight: 700; font-size: 0.9rem; margin-top: 4px;">
+                            <i class="fas fa-coins"></i> +¥${expectedProfit}
+                        </div>
                     </div>
-                    <div class="col-md-3">
-                        <small class="d-block">
-                            <strong>投注分配 (总额: ¥${opportunity.total_stake})</strong>
+                    <div class="col-md-4">
+                        <small class="d-block" style="color: #00ff88; font-weight: 600;">
+                            <i class="fas fa-coins"></i> 投注分配 (总额: ¥${opportunity.total_stake})
                         </small>
                         ${opportunity.home_bookmaker ? `
-                            <div class="d-flex justify-content-between">
+                            <div class="d-flex justify-content-between" style="color: #e0e7ff; font-size: 0.9rem;">
                                 <span>${opportunity.home_bookmaker.name} (${formatOdds(opportunity.home_odds)})</span>
-                                <span>${formatStake(opportunity.home_stake)}</span>
+                                <span style="color: #00f3ff; font-weight: 600;">¥${opportunity.home_stake ? opportunity.home_stake.toFixed(0) : '-'}</span>
                             </div>
                         ` : ''}
                         ${opportunity.draw_bookmaker ? `
-                            <div class="d-flex justify-content-between">
+                            <div class="d-flex justify-content-between" style="color: #e0e7ff; font-size: 0.9rem;">
                                 <span>${opportunity.draw_bookmaker.name} (${formatOdds(opportunity.draw_odds)})</span>
-                                <span>${formatStake(opportunity.draw_stake)}</span>
+                                <span style="color: #00f3ff; font-weight: 600;">¥${opportunity.draw_stake ? opportunity.draw_stake.toFixed(0) : '-'}</span>
                             </div>
                         ` : ''}
                         ${opportunity.away_bookmaker ? `
-                            <div class="d-flex justify-content-between">
+                            <div class="d-flex justify-content-between" style="color: #e0e7ff; font-size: 0.9rem;">
                                 <span>${opportunity.away_bookmaker.name} (${formatOdds(opportunity.away_odds)})</span>
-                                <span>${formatStake(opportunity.away_stake)}</span>
+                                <span style="color: #00f3ff; font-weight: 600;">¥${opportunity.away_stake ? opportunity.away_stake.toFixed(0) : '-'}</span>
                             </div>
                         ` : ''}
                     </div>
                     <div class="col-md-1 text-end">
-                        <button class="btn btn-outline-primary btn-sm" onclick="viewMatchOdds(${match.id})">
+                        <button class="btn-view-details" onclick="viewMatchOdds(${match.id})">
                             <i class="fas fa-eye"></i>
                         </button>
                     </div>
@@ -230,7 +287,21 @@ async function viewMatchOdds(matchId) {
             throw new Error(`HTTP error! status: ${response.status}`);
         }
 
-        const oddsData = await response.json();
+        const responseData = await response.json();
+        
+        // 检查后端返回的状态
+        if (responseData.status === 'error') {
+            throw new Error(responseData.message || '加载失败');
+        }
+        
+        // 处理后端返回的数据结构 { status: "success", data: match }
+        const oddsData = responseData.status === 'success' ? responseData.data : responseData;
+        
+        // 验证数据结构
+        if (!oddsData || !oddsData.home_team || !oddsData.away_team) {
+            throw new Error('数据格式错误');
+        }
+        
         showOddsModal(oddsData);
 
     } catch (error) {
@@ -242,12 +313,13 @@ async function viewMatchOdds(matchId) {
 }
 
 // 显示赔率对比模态框
-function showOddsModal(oddsData) {
+function showOddsModal(matchData) {
     const modal = document.getElementById('oddsModal');
     const title = document.getElementById('modal-match-title');
     const content = document.getElementById('modal-odds-content');
 
-    const match = oddsData.match;
+    // matchData现在是直接的比赛对象，不是嵌套在match属性中
+    const match = matchData;
     title.textContent = `${match.home_team.name} vs ${match.away_team.name} - 赔率对比`;
 
     // 生成赔率对比表格
@@ -255,12 +327,26 @@ function showOddsModal(oddsData) {
 
     // 按投注类型分组赔率
     const oddsByType = {};
-    oddsData.odds_by_bookmaker.forEach(odds => {
-        const key = `${odds.bet_type}_${odds.market || ''}`;
-        if (!oddsByType[key]) {
-            oddsByType[key] = [];
+    const bookmakerOdds = match.bookmaker_odds || [];
+    
+    bookmakerOdds.forEach(bookmaker => {
+        const bookmakerName = bookmaker.bookmaker_name || 'Unknown';
+        const markets = bookmaker.markets || {};
+        const h2h = markets.h2h || {};
+        
+        if (h2h.home_odds || h2h.draw_odds || h2h.away_odds) {
+            const key = '1X2_Full Time';
+            if (!oddsByType[key]) {
+                oddsByType[key] = [];
+            }
+            oddsByType[key].push({
+                bookmaker: { name: bookmakerName },
+                home_odds: h2h.home_odds,
+                draw_odds: h2h.draw_odds,
+                away_odds: h2h.away_odds,
+                timestamp: bookmaker.last_update || new Date().toISOString()
+            });
         }
-        oddsByType[key].push(odds);
     });
 
     Object.keys(oddsByType).forEach(typeKey => {
@@ -268,14 +354,14 @@ function showOddsModal(oddsData) {
         const odds = oddsByType[typeKey];
 
         html += `
-            <div class="col-md-6 mb-4">
+            <div class="col-md-12 mb-4">
                 <h6>${betType} ${market ? `(${market})` : ''}</h6>
                 <table class="table table-sm odds-table">
                     <thead>
                         <tr>
                             <th>博彩公司</th>
                             <th>主队</th>
-                            ${odds[0].draw_odds !== null ? '<th>平局</th>' : ''}
+                            <th>平局</th>
                             <th>客队</th>
                             <th>更新时间</th>
                         </tr>
@@ -288,7 +374,7 @@ function showOddsModal(oddsData) {
                 <tr>
                     <td><strong>${odd.bookmaker.name}</strong></td>
                     <td class="${isHighestOdds(odds, 'home_odds', odd.home_odds) ? 'best-odds' : ''}">${formatOdds(odd.home_odds)}</td>
-                    ${odd.draw_odds !== null ? `<td class="${isHighestOdds(odds, 'draw_odds', odd.draw_odds) ? 'best-odds' : ''}">${formatOdds(odd.draw_odds)}</td>` : ''}
+                    <td class="${isHighestOdds(odds, 'draw_odds', odd.draw_odds) ? 'best-odds' : ''}">${formatOdds(odd.draw_odds)}</td>
                     <td class="${isHighestOdds(odds, 'away_odds', odd.away_odds) ? 'best-odds' : ''}">${formatOdds(odd.away_odds)}</td>
                     <td><small>${formatDateTime(odd.timestamp)}</small></td>
                 </tr>
@@ -303,23 +389,6 @@ function showOddsModal(oddsData) {
     });
 
     html += '</div>';
-
-    // 如果有套利机会，显示详情
-    if (oddsData.arbitrage_opportunities.length > 0) {
-        html += `
-            <div class="mt-4">
-                <h6 class="text-success">
-                    <i class="fas fa-chart-pie"></i>
-                    发现套利机会
-                </h6>
-        `;
-
-        oddsData.arbitrage_opportunities.forEach(opp => {
-            html += createArbitrageCard(opp);
-        });
-
-        html += '</div>';
-    }
 
     content.innerHTML = html;
 
@@ -341,8 +410,21 @@ function updateStats() {
         ? (arbitrageOpportunities.reduce((sum, opp) => sum + opp.profit_percentage, 0) / arbitrageCount).toFixed(2)
         : 0;
 
-    document.getElementById('arbitrage-count').textContent = arbitrageCount;
-    document.getElementById('match-count').textContent = allMatches.length;
+    // 使用数字滚动动画
+    const arbitrageElement = document.getElementById('arbitrage-count');
+    const matchElement = document.getElementById('match-count');
+    
+    if (arbitrageElement && window.animateCounter) {
+        animateCounter(arbitrageElement, arbitrageCount, 1500);
+    } else {
+        arbitrageElement.textContent = arbitrageCount;
+    }
+    
+    if (matchElement && window.animateCounter) {
+        animateCounter(matchElement, allMatches.length, 1500);
+    } else {
+        matchElement.textContent = allMatches.length;
+    }
     document.getElementById('avg-profit').textContent = `${avgProfit}%`;
     document.getElementById('last-update').textContent = formatDateTime(new Date());
 }
@@ -357,17 +439,23 @@ function getUniqueMatchCount() {
 }
 
 // 应用筛选器
-function applyFilters() {
+async function applyFilters() {
     currentFilters.minProfit = parseFloat(document.getElementById('min-profit').value) || 0;
     currentFilters.league = document.getElementById('league-filter').value;
     currentFilters.betType = document.getElementById('bet-type-filter').value;
     currentFilters.sortBy = document.getElementById('sort-by').value;
 
-    renderArbitrageOpportunities();
+    // 重新从API加载套利机会数据（应用新的min_profit）
+    await loadArbitrageOpportunities();
+    
+    // 重置到第1页并重新加载比赛列表（应用联赛筛选）
+    currentPage = 1;
+    await loadMatches(1);
+    renderMatches();
 }
 
 // 重置筛选器
-function resetFilters() {
+async function resetFilters() {
     document.getElementById('min-profit').value = 0.5;
     document.getElementById('league-filter').value = '';
     document.getElementById('bet-type-filter').value = '';
@@ -380,7 +468,13 @@ function resetFilters() {
         sortBy: 'profit'
     };
 
-    renderArbitrageOpportunities();
+    // 重新从API加载套利机会数据
+    await loadArbitrageOpportunities();
+    
+    // 重置到第1页并重新加载比赛列表
+    currentPage = 1;
+    await loadMatches(1);
+    renderMatches();
 }
 
 // 刷新数据
@@ -469,24 +563,88 @@ function renderMatches() {
                 <small class="text-muted">请点击"刷新数据"获取最新比赛信息</small>
             </div>
         `;
+        // 隐藏分页控件
+        document.getElementById('matches-pagination').innerHTML = '';
         return;
     }
 
-    // 只显示前10场比赛，避免页面过长
-    const displayMatches = allMatches.slice(0, 10);
-
-    const html = displayMatches.map(match => {
+    // 显示当前页的比赛
+    const html = allMatches.map(match => {
         return createMatchCard(match);
     }).join('');
 
-    container.innerHTML = html + `
-        ${allMatches.length > 10 ? `<div class="text-center mt-3">
-            <small class="text-muted">显示 ${displayMatches.length} / ${allMatches.length} 场比赛</small>
-        </div>` : ''}
-    `;
+    container.innerHTML = html;
 
-    // 更新比赛数量徽章
-    document.getElementById('matches-badge').textContent = allMatches.length;
+    // 更新比赛数量徽章（显示总数）
+    document.getElementById('matches-badge').textContent = totalMatches;
+    
+    // 渲染分页控件
+    renderPagination();
+}
+
+// 渲染分页控件
+function renderPagination() {
+    const paginationContainer = document.getElementById('matches-pagination');
+    
+    if (totalPages <= 1) {
+        paginationContainer.innerHTML = '';
+        return;
+    }
+    
+    let html = '';
+    
+    // 上一页按钮
+    html += `
+        <li class="page-item ${currentPage === 1 ? 'disabled' : ''}">
+            <a class="page-link" href="#" onclick="changePage(${currentPage - 1}); return false;" aria-label="上一页">
+                <span aria-hidden="true">&laquo;</span>
+            </a>
+        </li>
+    `;
+    
+    // 页码按钮（最多显示5个）
+    const startPage = Math.max(1, currentPage - 2);
+    const endPage = Math.min(totalPages, startPage + 4);
+    
+    for (let i = startPage; i <= endPage; i++) {
+        html += `
+            <li class="page-item ${i === currentPage ? 'active' : ''}">
+                <a class="page-link" href="#" onclick="changePage(${i}); return false;">${i}</a>
+            </li>
+        `;
+    }
+    
+    // 下一页按钮
+    html += `
+        <li class="page-item ${currentPage === totalPages ? 'disabled' : ''}">
+            <a class="page-link" href="#" onclick="changePage(${currentPage + 1}); return false;" aria-label="下一页">
+                <span aria-hidden="true">&raquo;</span>
+            </a>
+        </li>
+    `;
+    
+    paginationContainer.innerHTML = html;
+}
+
+// 切换页面
+async function changePage(page) {
+    if (page < 1 || page > totalPages || page === currentPage) {
+        return;
+    }
+    
+    showLoading(true);
+    try {
+        await loadMatches(page);
+        renderMatches();
+        
+        // 滚动到顶部
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (error) {
+        console.error('加载页面失败:', error);
+        showError('加载页面失败: ' + error.message);
+    } finally {
+        showLoading(false);
+    }
 }
 
 // 创建比赛卡片
@@ -514,24 +672,24 @@ function createMatchCard(match) {
     }
 
     return `
-        <div class="card mb-2">
+        <div class="match-card spotlight-card mb-2 fade-in">
             <div class="card-body py-2">
                 <div class="row align-items-center">
-                    <div class="col-md-4">
-                        <h6 class="mb-1">
-                            <i class="fas fa-futbol text-primary me-1"></i>
+                    <div class="col-12 col-md-4 mb-2 mb-md-0">
+                        <h5 class="mb-1" style="color: #ffffff; font-weight: 700; font-size: 1.1rem;">
+                            <i class="fas fa-futbol" style="color: #00f3ff;" class="me-1"></i>
                             ${homeTeam.name || '主队'} vs ${awayTeam.name || '客队'}
-                        </h6>
-                        <small class="text-muted">
-                            <i class="fas fa-trophy me-1"></i>${league.name || '未知联赛'}
+                        </h5>
+                        <small style="color: #a5b4fc;">
+                            <i class="fas fa-trophy" class="me-1"></i>${league.name || '未知联赛'}
                         </small>
                     </div>
-                    <div class="col-md-4">
-                        <small class="text-muted">
-                            <i class="fas fa-clock me-1"></i>${formatDateTime(match.match_time)}
+                    <div class="col-6 col-md-4">
+                        <small style="color: #a5b4fc;">
+                            <i class="fas fa-clock" class="me-1"></i>${formatDateTime(match.match_time)}
                         </small><br>
-                        <small class="text-muted">
-                            <i class="fas fa-building me-1"></i>${bookmakerOdds.length} 家博彩公司
+                        <small style="color: #a5b4fc;">
+                            <i class="fas fa-building" class="me-1"></i>${bookmakerOdds.length} 家博彩公司
                         </small>
                     </div>
                     ${oddsDisplay}

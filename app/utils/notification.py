@@ -120,15 +120,20 @@ class NotificationService:
             msg.attach(html_part)
 
             # 发送邮件
-            with smtplib.SMTP(self.smtp_server, self.smtp_port) as server:
+            logger.info(f"正在连接到 SMTP 服务器: {self.smtp_server}:{self.smtp_port}")
+            with smtplib.SMTP(self.smtp_server, self.smtp_port, timeout=30) as server:
+                logger.info("启动 TLS 加密...")
                 server.starttls()
+                logger.info("正在登录...")
                 server.login(self.smtp_username, self.smtp_password)
+                logger.info(f"正在发送邮件到: {to_emails}")
                 server.send_message(msg, to_addrs=to_emails)
 
             logger.info(f"邮件发送成功: {subject}")
 
         except Exception as e:
             logger.error(f"发送邮件失败: {str(e)}")
+            logger.error(f"SMTP配置: server={self.smtp_server}, port={self.smtp_port}, user={self.smtp_username}")
             raise
 
     def _generate_arbitrage_email_content(self, opportunities: List) -> str:

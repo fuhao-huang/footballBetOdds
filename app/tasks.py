@@ -144,7 +144,7 @@ def find_new_arbitrage_opportunities(self):
             )
 
             high_profit_opportunities = db.query(ArbitrageOpportunity).filter(
-                ArbitrageOpportunity.profit_percentage >= 2.0,
+                ArbitrageOpportunity.profit_percentage >= 5.0,
                 ArbitrageOpportunity.is_active == True,
                 ArbitrageOpportunity.created_at >= datetime.now() - timedelta(minutes=10)
             ).all()
@@ -374,3 +374,258 @@ def manual_scrape_all(self):
             meta={'status': error_msg, 'error': str(e)}
         )
         raise
+
+
+@celery_app.task(bind=True)
+def sync_football_api_data(self):
+    """从Football API同步数据到数据库"""
+    from .models.database import Team, League, Bookmaker as BM, Odds
+    
+    task_id = self.request.id
+    logger.info(f"开始同步Football API数据 (任务ID: {task_id})")
+    
+    db = SessionLocal()
+    try:
+        import requests
+        from datetime import timedelta
+        
+        api_key = os.getenv('FOOTBALL_API_KEY', '')
+        api_base = os.getenv('FOOTBALL_API_BASE_URL', 'https://v3.football.api-sports.io')
+        
+        if not api_key:
+            logger.warning("未配置FOOTBALL_API_KEY，跳过同步")
+            return {'status': 'skipped', 'reason': 'no_api_key'}
+        
+        session = requests.Session()
+        session.headers.update({'x-apisports-key': api_key})
+        
+        total_matches = 0
+        total_odds = 0
+        
+        # 获取未来7天的比赛赔率（每天获取20页，每页10场）
+        for day_offset in range(7):
+            target_date = (datetime.now() + timedelta(days=day_offset)).strftime('%Y-%m-%d')
+            
+            for page in range(1, 21):  # 每页10场，获取前20页（最多200场/天）
+                try:
+                    url = f"{api_base}/odds"
+                    params = {'date': target_date, 'page': str(page)}
+                    
+                    response = session.get(url, params=params, timeout=30)
+                    response.raise_for_status()
+                    
+                    odds_data = response.json()
+                    fixtures = odds_data.get('response', [])
+                    
+                    if not fixtures:
+                        break
+                    
+                    # 处理每个fixture
+                    for fixture_item in fixtures:
+                        fixture = fixture_item.get('fixture', {})
+                        league = fixture_item.get('league', {})
+                        bookmakers = fixture_item.get('bookmakers', [])
+                        
+                        fixture_id = fixture.get('id')
+                        if not fixture_id:
+                            continue
+                        
+                        # 获取球队信息
+                        teams_url = f"{api_base}/fixtures"
+                        teams_response = session.get(teams_url, params={'ids': str(fixture_id)}, timeout=30)
+                        teams_response.raise_for_status()
+                        teams_data = teams_response.json()
+                        
+                        home_team_name = ""
+                        away_team_name = ""
+                        if teams_data.get('response'):
+                            teams_info = teams_data['response'][0].get('teams', {})
+                            home_team_name = teams_info.get('home', {}).get('name', '')
+                            away_team_name = teams_info.get('away', {}).get('name', '')
+                        
+                        if not home_team_name or not away_team_name:
+                            continue
+                        
+                        # 创建或更新比赛记录（使用比赛时间+球队名称作为唯一标识）
+                        match_time_str = fixture.get('date', '')
+                        try:
+                            match_time = datetime.fromisoformat(match_time_str.replace('Z', '+00:00'))
+                            # 转换为本地时间进行比较
+                            match_time_naive = match_time.replace(tzinfo=None)
+                        except:
+                            match_time_naive = datetime.now()
+                        
+                        # 查找是否已存在相同比赛（同一天、相同球队）
+                        existing_match = db.query(Match).join(Team, Match.home_team_id == Team.id).filter(
+                            Team.name == home_team_name,
+                            Match.match_time >= match_time_naive.replace(hour=0, minute=0, second=0),
+                            Match.match_time < match_time_naive.replace(hour=0, minute=0, second=0) + timedelta(days=1)
+                        ).first()
+                        
+                        if not existing_match:
+                            existing_match = db.query(Match).join(Team, Match.away_team_id == Team.id).filter(
+                                Team.name == away_team_name,
+                                Match.match_time >= match_time_naive.replace(hour=0, minute=0, second=0),
+                                Match.match_time < match_time_naive.replace(hour=0, minute=0, second=0) + timedelta(days=1)
+                            ).first()
+                        
+                        match = existing_match
+                        
+                        if not match:
+                            # 创建或获取联赛
+                            league_name = league.get('name', '')
+                            league_obj = db.query(League).filter(
+                                League.name == league_name
+                            ).first()
+                            
+                            if not league_obj:
+                                league_obj = League(name=league_name, country=league.get('country', ''))
+                                db.add(league_obj)
+                                try:
+                                    db.flush()
+                                except Exception as flush_error:
+                                    db.rollback()
+                                    logger.error(f"创建联赛失败: {str(flush_error)}")
+                                    continue
+                            
+                            # 创建球队
+                            home_team = db.query(Team).filter(Team.name == home_team_name).first()
+                            if not home_team:
+                                home_team = Team(name=home_team_name, country=league.get('country', ''))
+                                db.add(home_team)
+                                try:
+                                    db.flush()
+                                except Exception as flush_error:
+                                    db.rollback()
+                                    logger.error(f"创建主队失败: {str(flush_error)}")
+                                    continue
+                            
+                            away_team = db.query(Team).filter(Team.name == away_team_name).first()
+                            if not away_team:
+                                away_team = Team(name=away_team_name, country=league.get('country', ''))
+                                db.add(away_team)
+                                try:
+                                    db.flush()
+                                except Exception as flush_error:
+                                    db.rollback()
+                                    logger.error(f"创建客队失败: {str(flush_error)}")
+                                    continue
+                            
+                            # 创建比赛
+                            match_time_str = fixture.get('date', '')
+                            try:
+                                match_time = datetime.fromisoformat(match_time_str.replace('Z', '+00:00'))
+                            except:
+                                match_time = datetime.now()
+                            
+                            match = Match(
+                                home_team_id=home_team.id,
+                                away_team_id=away_team.id,
+                                league_id=league_obj.id,
+                                match_time=match_time_naive,
+                                status='scheduled'
+                            )
+                            db.add(match)
+                            db.flush()
+                            total_matches += 1
+                        
+                        # 保存赔率数据
+                        for bookmaker_data in bookmakers:
+                            bookmaker_name = bookmaker_data.get('name', '')
+                            bets = bookmaker_data.get('bets', [])
+                            
+                            # 获取或创建博彩公司
+                            bookmaker = db.query(BM).filter(BM.name == bookmaker_name).first()
+                            if not bookmaker:
+                                bookmaker = BM(name=bookmaker_name, url='', is_active=True)
+                                db.add(bookmaker)
+                                try:
+                                    db.flush()
+                                except Exception as flush_error:
+                                    db.rollback()
+                                    logger.error(f"创建博彩公司失败: {str(flush_error)}")
+                                    continue
+                            
+                            # 处理赔率
+                            for bet in bets:
+                                bet_name = bet.get('name', '')
+                                values = bet.get('values', [])
+                                
+                                if 'Match Winner' in bet_name:
+                                    home_odds = None
+                                    draw_odds = None
+                                    away_odds = None
+                                    
+                                    for value in values:
+                                        val = value.get('value', '')
+                                        odd = value.get('odd', '')
+                                        if odd and odd != 'None':
+                                            try:
+                                                odd_float = float(odd)
+                                                if val == 'Home':
+                                                    home_odds = odd_float
+                                                elif val == 'Draw':
+                                                    draw_odds = odd_float
+                                                elif val == 'Away':
+                                                    away_odds = odd_float
+                                            except:
+                                                continue
+                                    
+                                    if home_odds and draw_odds and away_odds:
+                                        odds = Odds(
+                                            match_id=match.id,
+                                            bookmaker_id=bookmaker.id,
+                                            bet_type='1X2',
+                                            market='Full Time',
+                                            home_odds=home_odds,
+                                            draw_odds=draw_odds,
+                                            away_odds=away_odds
+                                        )
+                                        db.add(odds)
+                                        total_odds += 1
+                    
+                    logger.info(f"已处理 {target_date} 第{page}页")
+                    
+                except Exception as e:
+                    logger.error(f"处理 {target_date} 第{page}页失败: {str(e)}")
+                    continue
+        
+        db.commit()
+        
+        result = {
+            'matches_synced': total_matches,
+            'odds_synced': total_odds,
+            'timestamp': datetime.now().isoformat()
+        }
+        
+        logger.info(f"Football API数据同步完成: {result}")
+        
+        # 同步完成后，立即查找套利机会
+        logger.info("开始查找套利机会...")
+        processor = DataProcessor()
+        opportunities_count = processor._find_arbitrage_opportunities(db)
+        
+        # 发送通知
+        if opportunities_count > 0:
+            high_profit_opportunities = db.query(ArbitrageOpportunity).filter(
+                ArbitrageOpportunity.profit_percentage >= 5.0,
+                ArbitrageOpportunity.is_active == True,
+                ArbitrageOpportunity.created_at >= datetime.now() - timedelta(minutes=10)
+            ).all()
+            
+            if high_profit_opportunities:
+                notification_service = NotificationService()
+                notification_service.send_arbitrage_alert(high_profit_opportunities)
+        
+        result['arbitrage_opportunities'] = opportunities_count
+        result['high_profit_count'] = len(high_profit_opportunities) if opportunities_count > 0 else 0
+        
+        return result
+        
+    except Exception as e:
+        db.rollback()
+        error_msg = f"同步Football API数据失败: {str(e)}"
+        logger.error(error_msg)
+        raise
+    finally:
+        db.close()
